@@ -1,10 +1,19 @@
+// clang-format off
+// (Logos directives such as %hook/%end must stay at column 0; do not let an
+// editor re-indent this file.)
+
 #import "YTVolumeHUD.h"
 #import <AVFoundation/AVFoundation.h>
-#import <AudioToolbox/AudioToolbox.h>
 #import <UIKit/UIKit.h>
+#import <UIKit/UIGestureRecognizerSubclass.h>
+#import <math.h>
 #import <objc/runtime.h>
+#import <os/lock.h>
 
+// -----------------------------------------------------
 // YouTube Settings Headers
+// -----------------------------------------------------
+
 @interface YTSettingsCell : UITableViewCell
 @end
 
@@ -45,91 +54,181 @@
 - (void)updateVolumeBoostYTSectionWithEntry:(id)entry;
 @end
 
+// Settings category ID. YouGroupSettings lists 'ndyt' as VolumeBoostYT in its
+// built-in "Tweaks" group, so this value must not change.
 static const NSInteger TweakSection = 'ndyt';
 static NSString *const kVolumeBoostYTEnabledKey = @"VolumeBoostYTEnabled";
 
-static BOOL IsVolumeBoostYTEnabled() {
-  NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-  if ([defaults objectForKey:kVolumeBoostYTEnabledKey] == nil) {
-    return YES; // Default to enabled
-  }
-  return [defaults boolForKey:kVolumeBoostYTEnabledKey];
+// Cached so the audio hooks (possibly on non-main threads) and the gesture
+// recognizer never hit NSUserDefaults on the hot path.
+static BOOL gTweakEnabled = YES;
+
+static void LoadTweakEnabled(void) {
+  id value = [[NSUserDefaults standardUserDefaults]
+      objectForKey:kVolumeBoostYTEnabledKey];
+  gTweakEnabled = value ? [value boolValue] : YES; // Default to enabled
 }
 
+static BOOL IsVolumeBoostYTEnabled(void) { return gTweakEnabled; }
+
 // -----------------------------------------------------
-// CONFIGURATION: Set to 1 to remember volume across app restarts, 0 to reset to
-// 100% on launch.
+// Gain model
+//
+// gain is an amplitude multiplier applied on top of the app's own volume:
+//   1.0 = 100% (app volume untouched), 20.0 = 2000% (+26 dB), 0 = muted.
+// The HUD shows exactly this value. The gesture moves in dB, so equal finger
+// travel gives an equal loudness change in both directions.
+// -----------------------------------------------------
+
+static const float kMaxGain = 20.0f;      // 2000%
+static const float kMaxGainDB = 26.0206f; // 20 * log10(20)
+static const float kMinGainDB = -30.0f;   // ~3%; one step below this mutes
+static const float kGainStepDB = 0.5f;    // gesture quantisation
+static const float kDetentDB = 1.5f;      // flat zone that holds 100%
+static const float kPointsPerDB = 12.0f;  // vertical finger travel per dB
+
+// -----------------------------------------------------
+// CONFIGURATION: Set to 1 to remember the gain across app restarts, 0 to
+// reset to 100% on launch.
 // -----------------------------------------------------
 #define ENABLE_VOLUME_PERSISTENCE 0
 
 #if ENABLE_VOLUME_PERSISTENCE
-static NSString *const kCustomYouTubeVolumeScalarKey =
-    @"CustomYouTubeVolumeScalar";
-#else
-static float currentVolumeMultiplier = 1.0f;
+static NSString *const kGainKey = @"VolumeBoostYTGain";
 #endif
 
-static NSHashTable *activeRenderers = nil;
+// Written on the main thread, read from audio hooks on any thread (an aligned
+// 32-bit float, so a reader sees either the old or the new value).
+static float gGain = 1.0f;
+
+// -----------------------------------------------------
+// Renderer registry + per-renderer base volume
+//
+// Every hooked player remembers the volume the app itself asked for (the
+// "base" volume); the setter applies base x gain. Re-applying the gain starts
+// from base, so it never overrides what the app set (mute, ads, ducking, ...).
+//
+// The getter is deliberately not hooked: AVFoundation may read its own
+// property internally, and handing it the base value could silently drop the
+// boost. Known limitation: if the app reads volume and writes a scaled value
+// back, the gain is applied to the already boosted value (same as before).
+// -----------------------------------------------------
+
+@protocol VBVolumeControllable <NSObject>
+@property(nonatomic) float volume;
+@end
+
+static NSHashTable *gRenderers = nil;
+static os_unfair_lock gRenderersLock = OS_UNFAIR_LOCK_INIT;
+static const void *kBaseVolumeKey = &kBaseVolumeKey;
 
 static void RegisterRenderer(id renderer) {
-  if (!activeRenderers) {
-    activeRenderers = [NSHashTable weakObjectsHashTable];
-  }
-  if (renderer) {
-    [activeRenderers addObject:renderer];
+  if (!renderer)
+    return;
+  os_unfair_lock_lock(&gRenderersLock);
+  [gRenderers addObject:renderer];
+  os_unfair_lock_unlock(&gRenderersLock);
+}
+
+static NSArray *RegisteredRenderers(void) {
+  os_unfair_lock_lock(&gRenderersLock);
+  NSArray *renderers = gRenderers.allObjects;
+  os_unfair_lock_unlock(&gRenderersLock);
+  return renderers;
+}
+
+static NSNumber *StoredBaseVolume(id renderer) {
+  return objc_getAssociatedObject(renderer, kBaseVolumeKey);
+}
+
+static void StoreBaseVolume(id renderer, float volume) {
+  objc_setAssociatedObject(renderer, kBaseVolumeKey, @(volume),
+                           OBJC_ASSOCIATION_RETAIN);
+}
+
+static float EffectiveVolume(float baseVolume) {
+  return IsVolumeBoostYTEnabled() ? baseVolume * gGain : baseVolume;
+}
+
+// Sets base x gain on one renderer through the setter hook. Until the app
+// calls setVolume: we have never touched the renderer, so its current volume
+// is still the app's own value.
+static void ApplyGain(id renderer) {
+  if (![renderer respondsToSelector:@selector(volume)] ||
+      ![renderer respondsToSelector:@selector(setVolume:)])
+    return;
+  id<VBVolumeControllable> controllable = renderer;
+  NSNumber *base = StoredBaseVolume(renderer);
+  controllable.volume = base ? base.floatValue : controllable.volume;
+}
+
+static void ReapplyGainToAllRenderers(void) {
+  for (id renderer in RegisteredRenderers()) {
+    ApplyGain(renderer);
   }
 }
 
-// Helper to get current volume multiplier
-static float GetCustomVolumeMultiplier() {
+// New players (e.g. the next video) get the current gain even if the app
+// never calls setVolume: on them.
+static void RendererDidInit(id renderer) {
+  if (!renderer)
+    return;
+  RegisterRenderer(renderer);
+  if (IsVolumeBoostYTEnabled() && gGain != 1.0f) {
+    ApplyGain(renderer);
+  }
+}
+
+static void SetGain(float gain) {
+  if (!(gain >= 0.0f)) // also catches NaN
+    gain = 0.0f;
+  if (gain > kMaxGain)
+    gain = kMaxGain;
+  if (gain == gGain)
+    return;
+  gGain = gain;
 #if ENABLE_VOLUME_PERSISTENCE
-  NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-  if ([defaults objectForKey:kCustomYouTubeVolumeScalarKey] == nil) {
-    return 1.0f; // Default to 100% volume
-  }
-  return [defaults floatForKey:kCustomYouTubeVolumeScalarKey];
-#else
-  return currentVolumeMultiplier;
+  [[NSUserDefaults standardUserDefaults] setFloat:gain forKey:kGainKey];
 #endif
+  ReapplyGainToAllRenderers();
 }
 
-static float GetLogarithmicAudioMultiplier() {
-  float m = GetCustomVolumeMultiplier();
-  if (m <= 1.0f) {
-    return m;
-  }
-  // m goes from 1.0 to 20.0 in the UI (2000%).
-  // We map this linearly to an exponent to achieve 200.0x physical amplitude
-  // max. powf(200.0f, (m - 1.0f) / 19.0f) ensures m=20 gives 200^1 = 200x.
-  return powf(200.0f, (m - 1.0f) / 19.0f);
+// -----------------------------------------------------
+// Gesture position <-> gain
+//
+// The gesture keeps a "raw" position in dB. A flat detent of +-kDetentDB
+// around 0 dB holds exactly 100%; outside it the value moves in kGainStepDB
+// steps. The raw position is clamped, so reversing after overshooting an end
+// responds immediately.
+// -----------------------------------------------------
+
+static float RawPositionMin(void) {
+  return kMinGainDB - kGainStepDB - kDetentDB;
 }
 
-static void NotifyVolumeChange() {
-  for (id renderer in [activeRenderers allObjects]) {
-    if ([renderer respondsToSelector:@selector(setVolume:)]) {
-      // Re-apply base volume 1.0, which then gets intercepted by our hook to
-      // apply the multiplier
-      [renderer setVolume:1.0f];
-    }
-  }
+static float RawPositionMax(void) { return kMaxGainDB + kDetentDB; }
+
+static float EffectiveDBFromRaw(float raw) {
+  if (fabsf(raw) <= kDetentDB)
+    return 0.0f;
+  float db = raw - copysignf(kDetentDB, raw);
+  return roundf(db / kGainStepDB) * kGainStepDB;
 }
 
-static void SetCustomVolumeMultiplier(float multiplier) {
-  if (multiplier < 0.0f)
-    multiplier = 0.0f;
-  if (multiplier > 20.0f)
-    multiplier = 20.0f;
+static float GainFromEffectiveDB(float db) {
+  if (db < kMinGainDB - kGainStepDB * 0.5f)
+    return 0.0f; // muted
+  if (db > kMaxGainDB - kGainStepDB * 0.5f)
+    return kMaxGain; // land exactly on 2000%
+  return powf(10.0f, db / 20.0f);
+}
 
-#if ENABLE_VOLUME_PERSISTENCE
-  [[NSUserDefaults standardUserDefaults]
-      setFloat:multiplier
-        forKey:kCustomYouTubeVolumeScalarKey];
-  [[NSUserDefaults standardUserDefaults] synchronize];
-#else
-  currentVolumeMultiplier = multiplier;
-#endif
-
-  NotifyVolumeChange();
+static float RawFromGain(float gain) {
+  float db = (gain > 0.0f) ? 20.0f * log10f(gain) : kMinGainDB - kGainStepDB;
+  if (fabsf(db) < 0.001f)
+    return 0.0f;
+  float raw = db + copysignf(kDetentDB, db);
+  return fminf(fmaxf(raw, RawPositionMin()), RawPositionMax());
 }
 
 // -----------------------------------------------------
@@ -139,204 +238,352 @@ static void SetCustomVolumeMultiplier(float multiplier) {
 %hook AVPlayer
 - (instancetype)init {
   id orig = %orig;
-  RegisterRenderer(orig);
+  RendererDidInit(orig);
+  return orig;
+}
+- (instancetype)initWithPlayerItem:(AVPlayerItem *)item {
+  id orig = %orig;
+  RendererDidInit(orig);
   return orig;
 }
 - (void)setVolume:(float)volume {
   RegisterRenderer(self);
-  if (IsVolumeBoostYTEnabled()) {
-    volume = volume * GetLogarithmicAudioMultiplier();
-  }
-  %orig(volume);
+  StoreBaseVolume(self, volume);
+  %orig(EffectiveVolume(volume));
 }
 %end
 
 %hook AVAudioPlayerNode
 - (instancetype)init {
   id orig = %orig;
-  RegisterRenderer(orig);
+  RendererDidInit(orig);
   return orig;
 }
 - (void)setVolume:(float)volume {
   RegisterRenderer(self);
-  if (IsVolumeBoostYTEnabled()) {
-    volume = volume * GetLogarithmicAudioMultiplier();
-  }
-  %orig(volume);
+  StoreBaseVolume(self, volume);
+  %orig(EffectiveVolume(volume));
 }
 %end
 
 %hook AVAudioPlayer
 - (instancetype)initWithContentsOfURL:(NSURL *)url error:(NSError **)outError {
   id orig = %orig;
-  RegisterRenderer(orig);
+  RendererDidInit(orig);
   return orig;
 }
 - (instancetype)initWithData:(NSData *)data error:(NSError **)outError {
   id orig = %orig;
-  RegisterRenderer(orig);
+  RendererDidInit(orig);
   return orig;
 }
 - (void)setVolume:(float)volume {
   RegisterRenderer(self);
-  if (IsVolumeBoostYTEnabled()) {
-    volume = volume * GetLogarithmicAudioMultiplier();
-  }
-  %orig(volume);
+  StoreBaseVolume(self, volume);
+  %orig(EffectiveVolume(volume));
 }
 %end
 
 %hook AVSampleBufferAudioRenderer
 - (instancetype)init {
   id orig = %orig;
-  RegisterRenderer(orig);
+  RendererDidInit(orig);
   return orig;
 }
 - (void)setVolume:(float)volume {
   RegisterRenderer(self);
-  if (IsVolumeBoostYTEnabled()) {
-    volume = volume * GetLogarithmicAudioMultiplier();
-  }
-  %orig(volume);
+  StoreBaseVolume(self, volume);
+  %orig(EffectiveVolume(volume));
 }
 %end
 
-    // -----------------------------------------------------
-    // UI Hooks for Configuration (Native Touch Tracking via sendEvent:)
-    // -----------------------------------------------------
+// -----------------------------------------------------
+// Right-edge volume gesture
+//
+// A gesture recognizer on the app's window instead of swallowing events in
+// -[UIWindow sendEvent:]. Touches reach the app untouched until the gesture
+// is recognized; only then does UIKit cancel them in the views below. Taps
+// and scrolls that start at the edge therefore keep working, and UIKit
+// arbitrates against scroll views and other tweaks' gestures.
+//
+// Recognition: the touch starts within kEdgeZoneWidth of the right edge, it is
+// the only finger on screen, and after kDecisionDistance points of travel it
+// is moving inward (left) at most ~27 degrees off horizontal. Vertical or
+// diagonal swipes fail and go to the scroll view as usual.
+// -----------------------------------------------------
 
-    static float gestureStartMultiplier = 1.0f;
-static BOOL possibleVolumeGesture = NO;
-static BOOL isTrackingVolumeGesture = NO;
-static CGPoint initialTouchPoint;
+static const CGFloat kEdgeZoneWidth = 25.0;
+static const CGFloat kDecisionDistance = 12.0;
+static const CGFloat kHorizontalRatio = 2.0; // inward dx >= 2 x |dy|
 
-%hook UIWindow
-- (void)sendEvent:(UIEvent *)event {
-  // Escape early if tweak is globally disabled in YouTube settings
-  if (!IsVolumeBoostYTEnabled()) {
-    %orig(event);
-    return;
+@interface VBEdgeVolumeGestureRecognizer : UIGestureRecognizer
+- (CGFloat)consumeVerticalDelta;
+@end
+
+@implementation VBEdgeVolumeGestureRecognizer {
+  UITouch *_trackedTouch;
+  CGPoint _startPoint;
+  CGPoint _lastPoint;
+  CGFloat _pendingDeltaY;
+}
+
+- (instancetype)initWithTarget:(id)target action:(SEL)action {
+  self = [super initWithTarget:target action:action];
+  if (self) {
+    self.cancelsTouchesInView = YES; // views get touchesCancelled on takeover
+    self.delaysTouchesBegan = NO;    // the app sees every touch immediately
+    self.delaysTouchesEnded = NO;
   }
+  return self;
+}
 
-  // Only track touches from the main screen
-  if (self.screen != [UIScreen mainScreen]) {
-    %orig(event);
-    return;
-  }
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+  [super touchesBegan:touches withEvent:event];
 
-  NSSet<UITouch *> *touches = [event allTouches];
-  if (touches.count == 0) {
-    %orig(event);
-    return;
-  }
-
-  UITouch *touch = [touches anyObject];
-  CGPoint location = [touch locationInView:self];
-
-  switch (touch.phase) {
-  case UITouchPhaseBegan: {
-    // Check if the touch is within 25 points of the right edge
-    CGFloat screenWidth = self.bounds.size.width;
-    if (location.x >= screenWidth - 25.0f) {
-      possibleVolumeGesture = YES;
-      isTrackingVolumeGesture = NO;
-      initialTouchPoint = location;
-      return; // Swallow the touch, start evaluating gesture
+  if (_trackedTouch) {
+    // Already following one finger: extra fingers never drive the volume.
+    for (UITouch *touch in touches) {
+      if (touch != _trackedTouch)
+        [self ignoreTouch:touch forEvent:event];
     }
-    break;
+    return;
   }
-  case UITouchPhaseMoved: {
-    if (possibleVolumeGesture) {
-      CGFloat dx = initialTouchPoint.x - location.x; // Positive if moving left
-      CGFloat dy = fabs(location.y - initialTouchPoint.y);
 
-      // Require moving left (inwards) by at least 15 points before locking in
-      if (dx > 15.0f && dx > dy) {
-        isTrackingVolumeGesture = YES;
-        possibleVolumeGesture = NO;
+  UITouch *touch = touches.anyObject;
+  UIView *view = self.view;
+  if (!IsVolumeBoostYTEnabled() || !view || touches.count != 1 ||
+      event.allTouches.count != 1 || touch.type != UITouchTypeDirect) {
+    self.state = UIGestureRecognizerStateFailed;
+    return;
+  }
 
-        // Lock in! Now calculate relative vertical drag from this exact point
-        initialTouchPoint = location;
-        gestureStartMultiplier = GetCustomVolumeMultiplier();
-        [[YTVolumeHUD sharedHUD] showWithValue:gestureStartMultiplier];
-        return; // Swallow
-      } else if (dy > 20.0f || dx < -10.0f) {
-        // Failed gesture (moved up/down too early, or moved further right off
-        // screen)
-        possibleVolumeGesture = NO;
-      } else {
-        return; // Still evaluating, swallow touch
+  CGPoint point = [touch locationInView:view];
+  if (point.x < CGRectGetWidth(view.bounds) - kEdgeZoneWidth) {
+    self.state = UIGestureRecognizerStateFailed;
+    return;
+  }
+
+  _trackedTouch = touch;
+  _startPoint = point;
+  _lastPoint = point;
+  _pendingDeltaY = 0;
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+  [super touchesMoved:touches withEvent:event];
+  if (!_trackedTouch || ![touches containsObject:_trackedTouch])
+    return;
+
+  CGPoint point = [_trackedTouch locationInView:self.view];
+
+  if (self.state == UIGestureRecognizerStatePossible) {
+    CGFloat inward = _startPoint.x - point.x; // > 0 when moving left
+    CGFloat vertical = fabs(point.y - _startPoint.y);
+    if (hypot(inward, vertical) < kDecisionDistance)
+      return; // not enough movement to decide yet
+
+    if (inward > 0 && inward >= kHorizontalRatio * vertical) {
+      _lastPoint = point; // vertical tracking starts here: no jump on lock-in
+      _pendingDeltaY = 0;
+      self.state = UIGestureRecognizerStateBegan;
+    } else {
+      self.state = UIGestureRecognizerStateFailed;
+    }
+    return;
+  }
+
+  _pendingDeltaY += point.y - _lastPoint.y;
+  _lastPoint = point;
+  self.state = UIGestureRecognizerStateChanged;
+}
+
+- (void)finishTrackedTouchIn:(NSSet<UITouch *> *)touches
+                   cancelled:(BOOL)cancelled {
+  if (!_trackedTouch || ![touches containsObject:_trackedTouch])
+    return;
+  if (self.state == UIGestureRecognizerStatePossible) {
+    self.state = UIGestureRecognizerStateFailed; // a tap: leave it to the app
+  } else if (self.state == UIGestureRecognizerStateBegan ||
+             self.state == UIGestureRecognizerStateChanged) {
+    self.state = cancelled ? UIGestureRecognizerStateCancelled
+                           : UIGestureRecognizerStateEnded;
+  }
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+  [super touchesEnded:touches withEvent:event];
+  [self finishTrackedTouchIn:touches cancelled:NO];
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches
+               withEvent:(UIEvent *)event {
+  [super touchesCancelled:touches withEvent:event];
+  [self finishTrackedTouchIn:touches cancelled:YES];
+}
+
+- (void)reset {
+  [super reset];
+  _trackedTouch = nil;
+  _pendingDeltaY = 0;
+}
+
+- (CGFloat)consumeVerticalDelta {
+  CGFloat delta = _pendingDeltaY;
+  _pendingDeltaY = 0;
+  return delta;
+}
+
+// Pans and swipes (scroll views, YouTube's own gestures, other tweaks) wait
+// for this recognizer to decide. It fails on touch-down for anything outside
+// the edge zone, so normal interaction is not delayed; for edge touches the
+// decision comes within kDecisionDistance points of travel.
+- (BOOL)shouldBeRequiredToFailByGestureRecognizer:
+    (UIGestureRecognizer *)otherGestureRecognizer {
+  return [otherGestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]] ||
+         [otherGestureRecognizer isKindOfClass:[UISwipeGestureRecognizer class]];
+}
+
+@end
+
+@interface VBVolumeGestureController : NSObject
++ (instancetype)sharedController;
+- (void)attachToWindow:(UIWindow *)window;
+- (void)attachToAllWindows;
+@end
+
+static const void *kGestureAttachedKey = &kGestureAttachedKey;
+
+static BOOL IsEligibleGestureWindow(UIWindow *window) {
+  if (![window isKindOfClass:[UIWindow class]])
+    return NO;
+  if (window.windowLevel != UIWindowLevelNormal)
+    return NO;
+  // Never attach to keyboard / text-effects windows: key presses at the right
+  // edge must not be touched.
+  NSString *className = NSStringFromClass([window class]);
+  if ([className containsString:@"Keyboard"] ||
+      [className containsString:@"TextEffects"])
+    return NO;
+  return YES;
+}
+
+@implementation VBVolumeGestureController {
+  float _rawPosition;
+  UISelectionFeedbackGenerator *_feedback;
+}
+
++ (instancetype)sharedController {
+  static VBVolumeGestureController *sharedInstance = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    sharedInstance = [[self alloc] init];
+  });
+  return sharedInstance;
+}
+
+- (void)attachToWindow:(UIWindow *)window {
+  if (!IsEligibleGestureWindow(window) ||
+      objc_getAssociatedObject(window, kGestureAttachedKey))
+    return;
+  VBEdgeVolumeGestureRecognizer *recognizer =
+      [[VBEdgeVolumeGestureRecognizer alloc]
+          initWithTarget:self
+                  action:@selector(handleGesture:)];
+  [window addGestureRecognizer:recognizer];
+  objc_setAssociatedObject(window, kGestureAttachedKey, @YES,
+                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+- (void)attachToAllWindows {
+  for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+    if (![scene isKindOfClass:[UIWindowScene class]])
+      continue;
+    for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+      [self attachToWindow:window];
+    }
+  }
+}
+
+- (void)handleGesture:(VBEdgeVolumeGestureRecognizer *)recognizer {
+  YTVolumeHUD *hud = [YTVolumeHUD sharedHUD];
+
+  switch (recognizer.state) {
+  case UIGestureRecognizerStateBegan:
+    _rawPosition = RawFromGain(gGain);
+    _feedback = [[UISelectionFeedbackGenerator alloc] init];
+    [_feedback prepare];
+    [hud beginTrackingInView:recognizer.view gain:gGain];
+    break;
+
+  case UIGestureRecognizerStateChanged: {
+    // Finger up (negative dy) = louder.
+    CGFloat dy = [recognizer consumeVerticalDelta];
+    float raw = _rawPosition - (float)dy / kPointsPerDB;
+    _rawPosition = fminf(fmaxf(raw, RawPositionMin()), RawPositionMax());
+
+    float gain = GainFromEffectiveDB(EffectiveDBFromRaw(_rawPosition));
+    if (gain != gGain) {
+      SetGain(gain);
+      // Haptic tick when landing on 100%, the maximum, or mute.
+      if (gain == 1.0f || gain == kMaxGain || gain == 0.0f) {
+        [_feedback selectionChanged];
+        [_feedback prepare];
       }
-    }
-
-    if (isTrackingVolumeGesture) {
-      CGFloat translationY = location.y - initialTouchPoint.y;
-
-      // Sweeping vertically up (negative Y) increases volume
-      // A full 570-point swipe upward reaches the 20x multiplier
-      float deltaMultiplier = -translationY / 30.0f;
-      float newMultiplier = gestureStartMultiplier + deltaMultiplier;
-
-      if (newMultiplier < 0.0f)
-        newMultiplier = 0.0f;
-      if (newMultiplier > 20.0f)
-        newMultiplier = 20.0f;
-
-      SetCustomVolumeMultiplier(newMultiplier);
-      [[YTVolumeHUD sharedHUD] showWithValue:newMultiplier];
-      return; // Swallow the touch
+      [hud updateGain:gain];
     }
     break;
   }
-  case UITouchPhaseEnded:
-  case UITouchPhaseCancelled: {
-    if (possibleVolumeGesture) {
-      possibleVolumeGesture = NO;
-      return; // Swallowed aborted tap
-    }
-    if (isTrackingVolumeGesture) {
-      isTrackingVolumeGesture = NO;
-      [[YTVolumeHUD sharedHUD] performSelector:@selector(hide)
-                                    withObject:nil
-                                    afterDelay:1.0];
-      return; // Swallow the touch
-    }
+
+  case UIGestureRecognizerStateEnded:
+  case UIGestureRecognizerStateCancelled:
+    _feedback = nil;
+    [hud endTracking];
     break;
-  }
+
   default:
     break;
   }
-
-  // Pass the event to the app if we are not tracking our custom gesture
-  %orig(event);
 }
-%end
 
-        // -----------------------------------------------------
-        // YouTube In-App Settings Integration
-        // -----------------------------------------------------
+@end
 
-        %group YouTubeSettings
+// -----------------------------------------------------
+// YouTube In-App Settings Integration
+// -----------------------------------------------------
 
-        %hook YTSettingsGroupData
+// The settings view controller is only reachable through a private ivar. Look
+// it up defensively: if YouTube renames it, the section stays empty instead of
+// throwing NSUndefinedKeyException.
+static id SettingsViewControllerForManager(id manager) {
+  Ivar ivar = class_getInstanceVariable(object_getClass(manager),
+                                        "_settingsViewControllerDelegate");
+  return ivar ? object_getIvar(manager, ivar) : nil;
+}
 
-    - (NSArray<NSNumber *> *)orderedCategories {
+%group YouTubeSettings
+
+%hook YTSettingsGroupData
+
+- (NSArray<NSNumber *> *)orderedCategories {
+  NSArray<NSNumber *> *categories = %orig;
+
   // Only inject into the main settings group (type 1)
-  if (self.type != 1)
-    return %orig;
+  if (self.type != 1 || !categories)
+    return categories;
 
-  // If another tweak (YouGroupSettings) handles grouping, let it do so
+  // If YouGroupSettings is installed it already lists this section in its
+  // "Tweaks" group; let it handle grouping.
   if (class_getClassMethod(objc_getClass("YTSettingsGroupData"),
-                           @selector(tweaks))) {
-    return %orig;
-  }
+                           @selector(tweaks)))
+    return categories;
 
-  NSMutableArray *mutableCategories = %orig.mutableCopy;
-  if (mutableCategories) {
-    // Insert our tweak section near the top
-    [mutableCategories insertObject:@(TweakSection) atIndex:0];
-  }
-  return mutableCategories.copy ?: %orig;
+  if ([categories containsObject:@(TweakSection)])
+    return categories;
+
+  NSMutableArray<NSNumber *> *mutableCategories = [categories mutableCopy];
+  // Insert our tweak section near the top
+  [mutableCategories insertObject:@(TweakSection) atIndex:0];
+  return [mutableCategories copy];
 }
 
 + (NSMutableArray<NSNumber *> *)tweaks {
@@ -349,55 +596,56 @@ static CGPoint initialTouchPoint;
 
 %end
 
-        %hook YTAppSettingsPresentationData
+%hook YTAppSettingsPresentationData
 
-    + (NSArray<NSNumber *> *)settingsCategoryOrder {
++ (NSArray<NSNumber *> *)settingsCategoryOrder {
   NSArray<NSNumber *> *order = %orig;
+  if (!order || [order containsObject:@(TweakSection)])
+    return order;
+
   NSUInteger insertIndex = [order indexOfObject:@(1)];
+  if (insertIndex == NSNotFound)
+    return order;
 
-  if (insertIndex != NSNotFound) {
-    NSMutableArray<NSNumber *> *mutableOrder = [order mutableCopy];
-    [mutableOrder insertObject:@(TweakSection) atIndex:insertIndex + 1];
-    return mutableOrder.copy;
-  }
-
-  return order ?: %orig;
+  NSMutableArray<NSNumber *> *mutableOrder = [order mutableCopy];
+  [mutableOrder insertObject:@(TweakSection) atIndex:insertIndex + 1];
+  return [mutableOrder copy];
 }
 
 %end
 
-        %hook YTSettingsSectionItemManager
+%hook YTSettingsSectionItemManager
 
-        %new(v@:@)
-    - (void)updateVolumeBoostYTSectionWithEntry:(id)entry {
-  NSMutableArray<YTSettingsSectionItem *> *sectionItems =
-      [NSMutableArray array];
+%new(v@:@)
+- (void)updateVolumeBoostYTSectionWithEntry:(id)entry {
   Class YTSettingsSectionItemClass = %c(YTSettingsSectionItem);
-
-  // Fallback if class not available (though it should be)
-  if (!YTSettingsSectionItemClass)
+  YTSettingsViewController *settingsViewController =
+      SettingsViewControllerForManager(self);
+  if (!YTSettingsSectionItemClass || !settingsViewController)
     return;
 
-  YTSettingsViewController *settingsViewController =
-      [self valueForKey:@"_settingsViewControllerDelegate"];
+  NSMutableArray<YTSettingsSectionItem *> *sectionItems =
+      [NSMutableArray array];
 
   YTSettingsSectionItem *enableTweak = [YTSettingsSectionItemClass
           switchItemWithTitle:@"Enable VolumeBoostYT"
-             titleDescription:@"Allow custom right-edge pan volume gesture"
+             titleDescription:@"Swipe in from the right edge, then drag up "
+                              @"or down to change YouTube's volume (up to "
+                              @"2000%)."
       accessibilityIdentifier:nil
                      switchOn:IsVolumeBoostYTEnabled()
                   switchBlock:^BOOL(YTSettingsCell *cell, BOOL enabled) {
                     [[NSUserDefaults standardUserDefaults]
                         setBool:enabled
                          forKey:kVolumeBoostYTEnabledKey];
-                    [[NSUserDefaults standardUserDefaults] synchronize];
+                    gTweakEnabled = enabled;
 
-                    // Re-fire volume to normalize or amplify existing active
-                    // players immediately
+                    // Disabling restores every player to the app's own volume
+                    // and starts from 100% when re-enabled.
                     if (!enabled) {
-                      SetCustomVolumeMultiplier(1.0f);
+                      SetGain(1.0f);
                     }
-                    NotifyVolumeChange();
+                    ReapplyGainToAllRenderers();
                     return YES;
                   }
                 settingItemId:0];
@@ -435,14 +683,28 @@ static CGPoint initialTouchPoint;
 
 %end
 
-    %end // end group YouTubeSettings
+%end // end group YouTubeSettings
 
-    %ctor {
+%ctor {
   // Never inject into SpringBoard (Home Screen)
   NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
   if ([bundleID isEqualToString:@"com.apple.springboard"]) {
     return;
   }
+
+  LoadTweakEnabled();
+  gRenderers = [[NSHashTable alloc]
+      initWithOptions:NSPointerFunctionsWeakMemory |
+                      NSPointerFunctionsObjectPointerPersonality
+             capacity:8];
+#if ENABLE_VOLUME_PERSISTENCE
+  NSNumber *savedGain =
+      [[NSUserDefaults standardUserDefaults] objectForKey:kGainKey];
+  if (savedGain) {
+    float gain = savedGain.floatValue;
+    gGain = (gain >= 0.0f && gain <= kMaxGain) ? gain : 1.0f;
+  }
+#endif
 
   // Check if YouTube classes exist instead of relying on Bundle ID,
   // because sideloaded apps (like LiveContainer) often change their Bundle IDs.
@@ -450,6 +712,24 @@ static CGPoint initialTouchPoint;
     %init(YouTubeSettings);
   }
 
-  // Always initialize the core AVPlayer and UIWindow touch hooks for every app
+  // Core audio hooks are always installed (sideload-friendly).
   %init;
+
+  // Attach the edge gesture to every normal-level window that becomes key,
+  // plus any window that was already key before we got here.
+  NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+  [center addObserverForName:UIWindowDidBecomeKeyNotification
+                      object:nil
+                       queue:[NSOperationQueue mainQueue]
+                  usingBlock:^(NSNotification *note) {
+                    [[VBVolumeGestureController sharedController]
+                        attachToWindow:note.object];
+                  }];
+  [center addObserverForName:UIApplicationDidBecomeActiveNotification
+                      object:nil
+                       queue:[NSOperationQueue mainQueue]
+                  usingBlock:^(NSNotification *note) {
+                    [[VBVolumeGestureController sharedController]
+                        attachToAllWindows];
+                  }];
 }

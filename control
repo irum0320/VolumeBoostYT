@@ -1,8 +1,8 @@
 Package: com.vasirakcalgux.volumeboostyt
 Name: VolumeBoostYT
-Version: 1.0.2
+Version: 1.1.0
 Architecture: iphoneos-arm64
-Description: An awesome MobileSubstrate tweak!
+Description: Gesture-based volume boost (up to 2000%) for YouTube, independent of the system volume.
 Maintainer: vasirakcalgux
 Author: vasirakcalgux
 Section: Tweaks
