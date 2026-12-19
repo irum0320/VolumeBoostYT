@@ -2,7 +2,7 @@ name: Build Tweak
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "**" ]
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
@@ -40,14 +40,26 @@ jobs:
         run: |
           mkdir -p output
           cp packages/*.deb output/
-          cp VolumeBoostYT.plist output/
-          
-          # Move the compiled dylib into the output folder for easy sideload access
+
+          # The compiled dylib is what sideloading tools (LiveContainer,
+          # Feather, ...) inject. Fail the build if it is missing.
           if [ -f .theos/obj/VolumeBoostYT.dylib ]; then
             cp .theos/obj/VolumeBoostYT.dylib output/
           elif [ -f .theos/obj/debug/VolumeBoostYT.dylib ]; then
             cp .theos/obj/debug/VolumeBoostYT.dylib output/
+          else
+            echo "VolumeBoostYT.dylib not found" >&2
+            exit 1
           fi
+
+      # Every build (any branch, PRs) is downloadable from the run's
+      # Summary page, so changes can be tested before they are released.
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VolumeBoostYT-${{ github.sha }}
+          path: output/*
+          if-no-files-found: error
 
       - name: Generate Release Tag
         id: tag
@@ -56,13 +68,17 @@ jobs:
           echo "tag=v${VERSION}" >> $GITHUB_OUTPUT
           echo "version=${VERSION}" >> $GITHUB_OUTPUT
 
+      # Releases come only from main (push or manual run), never from other
+      # branches or pull requests. Bump Version in `control` for a new tag;
+      # otherwise the existing release's files are replaced.
       - name: Publish to GitHub Releases
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
           name: VolumeBoostYT ${{ steps.tag.outputs.version }}
           files: output/*
           make_latest: true
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
