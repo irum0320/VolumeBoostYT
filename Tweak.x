@@ -4,6 +4,7 @@
 
 #import "YTVolumeHUD.h"
 #import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
 #import <UIKit/UIKit.h>
 #import <UIKit/UIGestureRecognizerSubclass.h>
 #import <math.h>
@@ -75,13 +76,14 @@ static BOOL IsVolumeBoostYTEnabled(void) { return gTweakEnabled; }
 // Gain model
 //
 // gain is an amplitude multiplier applied on top of the app's own volume:
-//   1.0 = 100% (app volume untouched), 20.0 = 2000% (+26 dB), 0 = muted.
-// The HUD shows exactly this value. The gesture moves in dB, so equal finger
-// travel gives an equal loudness change in both directions.
+//   1.0 = app volume untouched, 200.0 = +46 dB, 0 = muted.
+// The gesture moves in dB, so equal finger travel gives an equal loudness
+// change in both directions. The HUD shows perceived loudness, which roughly
+// doubles every +10 dB (sone scale): +46 dB reads ~2429%.
 // -----------------------------------------------------
 
-static const float kMaxGain = 20.0f;      // 2000%
-static const float kMaxGainDB = 26.0206f; // 20 * log10(20)
+static const float kMaxGain = 200.0f;     // +46 dB
+static const float kMaxGainDB = 46.0206f; // 20 * log10(200)
 static const float kMinGainDB = -30.0f;   // ~3%; one step below this mutes
 static const float kGainStepDB = 0.5f;    // gesture quantisation
 static const float kDetentDB = 1.5f;      // flat zone that holds 100%
@@ -194,6 +196,199 @@ static void SetGain(float gain) {
 }
 
 // -----------------------------------------------------
+// Audio diagnostics (test builds)
+//
+// Shown as extra HUD lines while dragging: which renderer classes carry
+// audio, the format YouTube feeds AVSampleBufferAudioRenderer, and the source
+// peak level. This tells whether a sample-level limiter is feasible (needs
+// LPCM) and whether the current boost pushes peaks past full scale, where
+// more gain only adds clipping instead of loudness.
+// -----------------------------------------------------
+#define ENABLE_AUDIO_DIAGNOSTICS 1
+
+static const CFAbsoluteTime kPeakHoldSeconds = 3.0;
+
+static struct {
+  BOOL seen;
+  AudioStreamBasicDescription format;
+  BOOL peakValid;
+  float peak; // linear full scale, max over the hold window
+  CFAbsoluteTime peakTime;
+} gAudioDiag;
+static os_unfair_lock gAudioDiagLock = OS_UNFAIR_LOCK_INIT;
+
+// Peak of a buffer's first contiguous segment; -1 if the format is not
+// supported for scanning.
+static float ScanPeak(const AudioStreamBasicDescription *asbd,
+                      const char *data, size_t length) {
+  BOOL isFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+  float peak = 0.0f;
+  if (isFloat && asbd->mBitsPerChannel == 32) {
+    const float *samples = (const float *)data;
+    size_t count = length / sizeof(float);
+    for (size_t i = 0; i < count; i++) {
+      float v = fabsf(samples[i]);
+      if (v > peak)
+        peak = v;
+    }
+  } else if (!isFloat && asbd->mBitsPerChannel == 16) {
+    const int16_t *samples = (const int16_t *)data;
+    size_t count = length / sizeof(int16_t);
+    int maxAbs = 0;
+    for (size_t i = 0; i < count; i++) {
+      int v = abs((int)samples[i]);
+      if (v > maxAbs)
+        maxAbs = v;
+    }
+    peak = maxAbs / 32768.0f;
+  } else if (!isFloat && asbd->mBitsPerChannel == 32) {
+    const int32_t *samples = (const int32_t *)data;
+    size_t count = length / sizeof(int32_t);
+    double maxAbs = 0;
+    for (size_t i = 0; i < count; i++) {
+      double v = fabs((double)samples[i]);
+      if (v > maxAbs)
+        maxAbs = v;
+    }
+    peak = (float)(maxAbs / 2147483648.0);
+  } else {
+    return -1.0f;
+  }
+  return peak;
+}
+
+static void InspectSampleBuffer(CMSampleBufferRef sampleBuffer) {
+  if (!sampleBuffer || !CMSampleBufferIsValid(sampleBuffer) ||
+      !CMSampleBufferDataIsReady(sampleBuffer))
+    return;
+  CMFormatDescriptionRef description =
+      CMSampleBufferGetFormatDescription(sampleBuffer);
+  if (!description ||
+      CMFormatDescriptionGetMediaType(description) != kCMMediaType_Audio)
+    return;
+  const AudioStreamBasicDescription *asbd =
+      CMAudioFormatDescriptionGetStreamBasicDescription(description);
+  if (!asbd)
+    return;
+
+  float peak = -1.0f;
+  if (asbd->mFormatID == kAudioFormatLinearPCM) {
+    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sampleBuffer);
+    size_t lengthAtOffset = 0, totalLength = 0;
+    char *data = NULL;
+    if (block &&
+        CMBlockBufferGetDataPointer(block, 0, &lengthAtOffset, &totalLength,
+                                    &data) == kCMBlockBufferNoErr &&
+        data && lengthAtOffset > 0) {
+      peak = ScanPeak(asbd, data, lengthAtOffset);
+    }
+  }
+
+  CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+  os_unfair_lock_lock(&gAudioDiagLock);
+  gAudioDiag.seen = YES;
+  gAudioDiag.format = *asbd;
+  if (peak >= 0.0f) {
+    if (!gAudioDiag.peakValid || peak >= gAudioDiag.peak ||
+        now - gAudioDiag.peakTime > kPeakHoldSeconds) {
+      gAudioDiag.peak = peak;
+      gAudioDiag.peakTime = now;
+    }
+    gAudioDiag.peakValid = YES;
+  } else {
+    gAudioDiag.peakValid = NO;
+  }
+  os_unfair_lock_unlock(&gAudioDiagLock);
+}
+
+static NSString *FourCCString(UInt32 code) {
+  unsigned char chars[5] = {(code >> 24) & 0xFF, (code >> 16) & 0xFF,
+                            (code >> 8) & 0xFF, code & 0xFF, 0};
+  for (int i = 0; i < 4; i++) {
+    if (chars[i] < 32 || chars[i] > 126)
+      chars[i] = '?';
+  }
+  NSString *string = [NSString stringWithUTF8String:(const char *)chars];
+  return [string stringByTrimmingCharactersInSet:
+                     [NSCharacterSet whitespaceCharacterSet]];
+}
+
+// Two HUD lines; *overFullScale is set when boosted peaks exceed 0 dBFS.
+static NSString *AudioDiagnosticsText(float gain, BOOL *overFullScale) {
+  *overFullScale = NO;
+
+  NSCountedSet *kinds = [NSCountedSet set];
+  for (id renderer in RegisteredRenderers()) {
+    if ([renderer isKindOfClass:[AVSampleBufferAudioRenderer class]])
+      [kinds addObject:@"SBAR"];
+    else if ([renderer isKindOfClass:[AVPlayer class]])
+      [kinds addObject:@"AVP"];
+    else if ([renderer isKindOfClass:[AVAudioPlayer class]])
+      [kinds addObject:@"AVAP"];
+    else if ([renderer isKindOfClass:[AVAudioPlayerNode class]])
+      [kinds addObject:@"NODE"];
+  }
+  NSMutableArray<NSString *> *kindParts = [NSMutableArray array];
+  for (NSString *kind in @[ @"SBAR", @"AVP", @"AVAP", @"NODE" ]) {
+    NSUInteger count = [kinds countForObject:kind];
+    if (count)
+      [kindParts addObject:[NSString stringWithFormat:@"%@x%lu", kind,
+                                                      (unsigned long)count]];
+  }
+  NSString *renderers =
+      kindParts.count ? [kindParts componentsJoinedByString:@" "] : @"none";
+
+  os_unfair_lock_lock(&gAudioDiagLock);
+  __typeof__(gAudioDiag) diag = gAudioDiag;
+  os_unfair_lock_unlock(&gAudioDiagLock);
+
+  if (!diag.seen) {
+    return [NSString
+        stringWithFormat:@"src: no SBAR buffers seen | %@\npeak: n/a",
+                         renderers];
+  }
+
+  const AudioStreamBasicDescription *f = &diag.format;
+  NSString *format;
+  if (f->mFormatID == kAudioFormatLinearPCM) {
+    BOOL isFloat = (f->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    format = [NSString stringWithFormat:@"lpcm %@%u %.1fk %uch",
+                                        isFloat ? @"f" : @"i",
+                                        (unsigned)f->mBitsPerChannel,
+                                        f->mSampleRate / 1000.0,
+                                        (unsigned)f->mChannelsPerFrame];
+  } else {
+    format = [NSString stringWithFormat:@"%@ %.1fk %uch",
+                                        FourCCString(f->mFormatID),
+                                        f->mSampleRate / 1000.0,
+                                        (unsigned)f->mChannelsPerFrame];
+  }
+
+  NSString *peakLine;
+  if (!diag.peakValid) {
+    peakLine = (f->mFormatID == kAudioFormatLinearPCM)
+                   ? @"peak: n/a (unsupported layout)"
+                   : @"peak: n/a (compressed)";
+  } else if (diag.peak <= 0.0f) {
+    peakLine = @"peak: silent";
+  } else {
+    float srcDB = 20.0f * log10f(diag.peak);
+    if (gain > 0.0f) {
+      float outDB = srcDB + 20.0f * log10f(gain);
+      *overFullScale = outDB > 0.0f;
+      peakLine = [NSString
+          stringWithFormat:@"peak: src %.1f -> out %+.1f dBFS%@", srcDB,
+                           outDB, *overFullScale ? @"  CLIP" : @""];
+    } else {
+      peakLine = [NSString stringWithFormat:@"peak: src %.1f dBFS", srcDB];
+    }
+  }
+
+  return [NSString
+      stringWithFormat:@"src: %@ | %@\n%@", format, renderers, peakLine];
+}
+
+// -----------------------------------------------------
 // Gesture position <-> gain
 //
 // The gesture keeps a "raw" position in dB. A flat detent of +-kDetentDB
@@ -219,7 +414,7 @@ static float GainFromEffectiveDB(float db) {
   if (db < kMinGainDB - kGainStepDB * 0.5f)
     return 0.0f; // muted
   if (db > kMaxGainDB - kGainStepDB * 0.5f)
-    return kMaxGain; // land exactly on 2000%
+    return kMaxGain; // land exactly on the maximum
   return powf(10.0f, db / 20.0f);
 }
 
@@ -295,6 +490,15 @@ static float RawFromGain(float gain) {
   StoreBaseVolume(self, volume);
   %orig(EffectiveVolume(volume));
 }
+%end
+
+%group AudioDiagnostics
+%hook AVSampleBufferAudioRenderer
+- (void)enqueueSampleBuffer:(CMSampleBufferRef)sampleBuffer {
+  InspectSampleBuffer(sampleBuffer);
+  %orig;
+}
+%end
 %end
 
 // -----------------------------------------------------
@@ -470,6 +674,7 @@ static BOOL IsEligibleGestureWindow(UIWindow *window) {
 @implementation VBVolumeGestureController {
   float _rawPosition;
   UISelectionFeedbackGenerator *_feedback;
+  CFAbsoluteTime _lastDiagnosticsUpdate;
 }
 
 + (instancetype)sharedController {
@@ -504,6 +709,18 @@ static BOOL IsEligibleGestureWindow(UIWindow *window) {
   }
 }
 
+- (void)refreshDiagnosticsForce:(BOOL)force {
+  if (!ENABLE_AUDIO_DIAGNOSTICS)
+    return;
+  CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+  if (!force && now - _lastDiagnosticsUpdate < 0.25)
+    return;
+  _lastDiagnosticsUpdate = now;
+  BOOL over = NO;
+  NSString *text = AudioDiagnosticsText(gGain, &over);
+  [[YTVolumeHUD sharedHUD] setDetailText:text warning:over];
+}
+
 - (void)handleGesture:(VBEdgeVolumeGestureRecognizer *)recognizer {
   YTVolumeHUD *hud = [YTVolumeHUD sharedHUD];
 
@@ -513,6 +730,7 @@ static BOOL IsEligibleGestureWindow(UIWindow *window) {
     _feedback = [[UISelectionFeedbackGenerator alloc] init];
     [_feedback prepare];
     [hud beginTrackingInView:recognizer.view gain:gGain];
+    [self refreshDiagnosticsForce:YES];
     break;
 
   case UIGestureRecognizerStateChanged: {
@@ -530,6 +748,9 @@ static BOOL IsEligibleGestureWindow(UIWindow *window) {
         [_feedback prepare];
       }
       [hud updateGain:gain];
+      [self refreshDiagnosticsForce:YES];
+    } else {
+      [self refreshDiagnosticsForce:NO]; // keep the peak reading live
     }
     break;
   }
@@ -631,7 +852,7 @@ static id SettingsViewControllerForManager(id manager) {
           switchItemWithTitle:@"Enable VolumeBoostYT"
              titleDescription:@"Swipe in from the right edge, then drag up "
                               @"or down to change YouTube's volume (up to "
-                              @"2000%)."
+                              @"+46 dB)."
       accessibilityIdentifier:nil
                      switchOn:IsVolumeBoostYTEnabled()
                   switchBlock:^BOOL(YTSettingsCell *cell, BOOL enabled) {
@@ -714,6 +935,9 @@ static id SettingsViewControllerForManager(id manager) {
 
   // Core audio hooks are always installed (sideload-friendly).
   %init;
+  if (ENABLE_AUDIO_DIAGNOSTICS) {
+    %init(AudioDiagnostics);
+  }
 
   // Attach the edge gesture to every normal-level window that becomes key,
   // plus any window that was already key before we got here.
