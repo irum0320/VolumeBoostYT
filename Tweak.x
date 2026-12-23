@@ -214,6 +214,7 @@ static struct {
   BOOL peakValid;
   float peak; // linear full scale, max over the hold window
   CFAbsoluteTime peakTime;
+  float baseVolume; // the app's own volume on the renderer being fed
 } gAudioDiag;
 static os_unfair_lock gAudioDiagLock = OS_UNFAIR_LOCK_INIT;
 
@@ -257,7 +258,7 @@ static float ScanPeak(const AudioStreamBasicDescription *asbd,
   return peak;
 }
 
-static void InspectSampleBuffer(CMSampleBufferRef sampleBuffer) {
+static void InspectSampleBuffer(id renderer, CMSampleBufferRef sampleBuffer) {
   if (!sampleBuffer || !CMSampleBufferIsValid(sampleBuffer) ||
       !CMSampleBufferDataIsReady(sampleBuffer))
     return;
@@ -284,10 +285,15 @@ static void InspectSampleBuffer(CMSampleBufferRef sampleBuffer) {
     }
   }
 
+  // No stored value means the app never set a volume, i.e. the 1.0 default.
+  NSNumber *base = StoredBaseVolume(renderer);
+  float baseVolume = base ? base.floatValue : 1.0f;
+
   CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
   os_unfair_lock_lock(&gAudioDiagLock);
   gAudioDiag.seen = YES;
   gAudioDiag.format = *asbd;
+  gAudioDiag.baseVolume = baseVolume;
   if (peak >= 0.0f) {
     if (!gAudioDiag.peakValid || peak >= gAudioDiag.peak ||
         now - gAudioDiag.peakTime > kPeakHoldSeconds) {
@@ -372,15 +378,19 @@ static NSString *AudioDiagnosticsText(float gain, BOOL *overFullScale) {
   } else if (diag.peak <= 0.0f) {
     peakLine = @"peak: silent";
   } else {
+    // Output peak = source peak x app volume x gain.
     float srcDB = 20.0f * log10f(diag.peak);
-    if (gain > 0.0f) {
-      float outDB = srcDB + 20.0f * log10f(gain);
+    float applied = diag.baseVolume * gain;
+    if (applied > 0.0f) {
+      float outDB = srcDB + 20.0f * log10f(applied);
       *overFullScale = outDB > 0.0f;
       peakLine = [NSString
-          stringWithFormat:@"peak: src %.1f -> out %+.1f dBFS%@", srcDB,
-                           outDB, *overFullScale ? @"  CLIP" : @""];
+          stringWithFormat:@"peak %.1f, app x%.2f -> %+.1f dBFS%@", srcDB,
+                           diag.baseVolume, outDB,
+                           *overFullScale ? @" CLIP" : @""];
     } else {
-      peakLine = [NSString stringWithFormat:@"peak: src %.1f dBFS", srcDB];
+      peakLine = [NSString stringWithFormat:@"peak %.1f, app x%.2f -> muted",
+                                            srcDB, diag.baseVolume];
     }
   }
 
@@ -495,7 +505,7 @@ static float RawFromGain(float gain) {
 %group AudioDiagnostics
 %hook AVSampleBufferAudioRenderer
 - (void)enqueueSampleBuffer:(CMSampleBufferRef)sampleBuffer {
-  InspectSampleBuffer(sampleBuffer);
+  InspectSampleBuffer(self, sampleBuffer);
   %orig;
 }
 %end
