@@ -204,7 +204,8 @@ static void SetGain(float gain) {
 // LPCM) and whether the current boost pushes peaks past full scale, where
 // more gain only adds clipping instead of loudness.
 // -----------------------------------------------------
-#define ENABLE_AUDIO_DIAGNOSTICS 1
+// Set to 1 for test builds only; releases ship with 0.
+#define ENABLE_AUDIO_DIAGNOSTICS 0
 
 static const CFAbsoluteTime kPeakHoldSeconds = 3.0;
 
