@@ -72,6 +72,9 @@ static void LoadTweakEnabled(void) {
 
 static BOOL IsVolumeBoostYTEnabled(void) { return gTweakEnabled; }
 
+// Set once in %ctor. Outside YouTube the gesture needs a player to act on.
+static BOOL gIsYouTube = NO;
+
 // -----------------------------------------------------
 // Gain model
 //
@@ -137,6 +140,14 @@ static NSArray *RegisteredRenderers(void) {
   NSArray *renderers = gRenderers.allObjects;
   os_unfair_lock_unlock(&gRenderersLock);
   return renderers;
+}
+
+// In YouTube the gesture is always available. In any other app it is only
+// available while the app holds a player we can boost; everywhere else a swipe
+// from the right edge would do nothing but block the app's own gesture.
+static BOOL IsGestureAvailable(void) {
+  return IsVolumeBoostYTEnabled() &&
+         (gIsYouTube || RegisteredRenderers().count > 0);
 }
 
 static NSNumber *StoredBaseVolume(id renderer) {
@@ -523,13 +534,13 @@ static float RawFromGain(float gain) {
 //
 // Recognition: the touch starts within kEdgeZoneWidth of the right edge, it is
 // the only finger on screen, and after kDecisionDistance points of travel it
-// is moving inward (left) at most ~27 degrees off horizontal. Vertical or
-// diagonal swipes fail and go to the scroll view as usual.
+// is moving inward (left) at most ~40 degrees off horizontal. Steeper
+// swipes fail and go to the scroll view as usual.
 // -----------------------------------------------------
 
 static const CGFloat kEdgeZoneWidth = 25.0;
 static const CGFloat kDecisionDistance = 12.0;
-static const CGFloat kHorizontalRatio = 2.0; // inward dx >= 2 x |dy|
+static const CGFloat kHorizontalRatio = 1.2; // inward dx >= 1.2 x |dy| (~40 deg)
 
 @interface VBEdgeVolumeGestureRecognizer : UIGestureRecognizer
 - (CGFloat)consumeVerticalDelta;
@@ -566,14 +577,15 @@ static const CGFloat kHorizontalRatio = 2.0; // inward dx >= 2 x |dy|
 
   UITouch *touch = touches.anyObject;
   UIView *view = self.view;
-  if (!IsVolumeBoostYTEnabled() || !view || touches.count != 1 ||
-      event.allTouches.count != 1 || touch.type != UITouchTypeDirect) {
+  if (!view || touches.count != 1 || event.allTouches.count != 1 ||
+      touch.type != UITouchTypeDirect) {
     self.state = UIGestureRecognizerStateFailed;
     return;
   }
 
   CGPoint point = [touch locationInView:view];
-  if (point.x < CGRectGetWidth(view.bounds) - kEdgeZoneWidth) {
+  if (point.x < CGRectGetWidth(view.bounds) - kEdgeZoneWidth ||
+      !IsGestureAvailable()) {
     self.state = UIGestureRecognizerStateFailed;
     return;
   }
@@ -658,6 +670,14 @@ static const CGFloat kHorizontalRatio = 2.0; // inward dx >= 2 x |dy|
          [otherGestureRecognizer isKindOfClass:[UISwipeGestureRecognizer class]];
 }
 
+// This recognizer sits on the window, so by default any recognizer deeper in
+// the app that recognizes first (a press, a custom or SwiftUI gesture) would
+// cancel it. An edge swipe must win regardless.
+- (BOOL)canBePreventedByGestureRecognizer:
+    (UIGestureRecognizer *)preventingGestureRecognizer {
+  return NO;
+}
+
 @end
 
 @interface VBVolumeGestureController : NSObject
@@ -671,7 +691,7 @@ static const void *kGestureAttachedKey = &kGestureAttachedKey;
 static BOOL IsEligibleGestureWindow(UIWindow *window) {
   if (![window isKindOfClass:[UIWindow class]])
     return NO;
-  if (window.windowLevel != UIWindowLevelNormal)
+  if (window.windowLevel >= UIWindowLevelStatusBar)
     return NO;
   // Never attach to keyboard / text-effects windows: key presses at the right
   // edge must not be touched.
@@ -941,6 +961,7 @@ static id SettingsViewControllerForManager(id manager) {
   // Check if YouTube classes exist instead of relying on Bundle ID,
   // because sideloaded apps (like LiveContainer) often change their Bundle IDs.
   if (NSClassFromString(@"YTSettingsGroupData")) {
+    gIsYouTube = YES;
     %init(YouTubeSettings);
   }
 
@@ -950,16 +971,20 @@ static id SettingsViewControllerForManager(id manager) {
     %init(AudioDiagnostics);
   }
 
-  // Attach the edge gesture to every normal-level window that becomes key,
-  // plus any window that was already key before we got here.
+  // Attach the edge gesture to every eligible window that is shown or becomes
+  // key, plus any window that was already up before we got here.
   NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
-  [center addObserverForName:UIWindowDidBecomeKeyNotification
-                      object:nil
-                       queue:[NSOperationQueue mainQueue]
-                  usingBlock:^(NSNotification *note) {
-                    [[VBVolumeGestureController sharedController]
-                        attachToWindow:note.object];
-                  }];
+  for (NSNotificationName name in @[
+         UIWindowDidBecomeVisibleNotification, UIWindowDidBecomeKeyNotification
+       ]) {
+    [center addObserverForName:name
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                      [[VBVolumeGestureController sharedController]
+                          attachToWindow:note.object];
+                    }];
+  }
   [center addObserverForName:UIApplicationDidBecomeActiveNotification
                       object:nil
                        queue:[NSOperationQueue mainQueue]
