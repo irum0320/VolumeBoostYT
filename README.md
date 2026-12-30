@@ -15,6 +15,18 @@ A powerful iOS tweak that provides an independent, gesture-based volume control 
 - **In-App Settings Integration:** Enable or disable the tweak from YouTube Settings. With YouGroupSettings installed it appears in the shared "Tweaks" group.
 - **Universal Compatibility:** Works with AVPlayer, AVAudioPlayer, AVAudioPlayerNode and AVSampleBufferAudioRenderer pipelines. Detects YouTube by its classes, so changed bundle IDs from sideloading (LiveContainer, Feather, ...) are fine.
 
+## What's New in 1.1.0
+- **The right edge works again:** taps and scrolls that start there now reach YouTube. 1.0.2 swallowed them.
+- **New gesture detection:** only a one-finger, near-horizontal swipe in from the right edge starts it.
+- **Even sensitivity:** lowering the volume is much less sensitive than in 1.0.2, and 100% has a small detent.
+- **New HUD numbers:** they show perceived loudness, not the old slider value. The maximum boost is still 200x (+46 dB).
+- **YouTube's own volume is kept:** the boost is applied on top of it, so the same boost can sound quieter than in 1.0.2.
+- **The `.deb` loads only in YouTube** (`com.google.ios.youtube`). 1.0.2 loaded into almost every app.
+
+**Upgrading a sideloaded app:** remove the old `VolumeBoostYT.dylib` before adding the new one. Having both applies the boost twice.
+
+If 1.1.0 doesn't work for you, [1.0.2](https://github.com/irum0320/VolumeBoostYT/releases/tag/v1.0.2) is still available.
+
 ## Tested Environments
 - **Rootless Jailbreak Targets:** Compatible with standard Theos build processes.
 - **Sideloaded Targets:** Can be injected via tools like LiveContainer into decrypted YouTube IPAs.
